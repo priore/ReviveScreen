@@ -6,12 +6,14 @@ bin="$app/Contents/MacOS/ReviveScreen"
 # rebuild only on source change: a new signature makes macOS ask for permissions again
 stale=
 [ -x "$bin" ] || stale=1
-for f in main.swift Settings.swift bridge.h Info.plist run.sh; do
+for f in main.swift Settings.swift bridge.h Info.plist run.sh AppIcon.icns; do
   if [ "$f" -nt "$bin" ]; then stale=1; fi
 done
 if [ -n "$stale" ]; then
   mkdir -p "$app/Contents/MacOS"
   cp Info.plist "$app/Contents/Info.plist"
+  mkdir -p "$app/Contents/Resources"
+  cp AppIcon.icns "$app/Contents/Resources/"
   swiftc -O -swift-version 5 -target "$(uname -m)-apple-macos14.0" -import-objc-header bridge.h main.swift Settings.swift -o "$bin"
   # a stable identity keeps the Screen Recording permission across rebuilds
   # macOS trashes an app signed with a revoked certificate as malware, and find-identity -v still lists such certificates

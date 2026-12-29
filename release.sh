@@ -15,6 +15,8 @@ dmg="build/ReviveScreen-$version.dmg"
 rm -rf build
 mkdir -p "$app/Contents/MacOS"
 cp Info.plist "$app/Contents/Info.plist"
+mkdir -p "$app/Contents/Resources"
+cp AppIcon.icns "$app/Contents/Resources/"
 for arch in arm64 x86_64; do
   swiftc -O -swift-version 5 -target "$arch-apple-macos14.0" -import-objc-header bridge.h main.swift Settings.swift -o "build/$arch"
 done

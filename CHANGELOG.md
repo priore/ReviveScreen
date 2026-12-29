@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.1.0] - 2026-12-29
+
+### Added
+- Home screen icon on the iPad, and an app icon on the Mac.
+
 ## [1.0.1] - 2026-12-29
 
 ### Fixed
