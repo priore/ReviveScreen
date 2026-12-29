@@ -1,0 +1,31 @@
+# Changelog
+
+## [1.0.0] - 2026-12-29
+
+First public release.
+
+### Added — Display
+- **Extend**: a virtual display that turns an old iPad into a second monitor for the Mac.
+- **Mirror**: the main display, shown with its aspect ratio preserved.
+- **Selectable resolution**: 1024x768 (default), 1280x800, 1366x1024, 1334x750.
+- View only: no touch or keyboard input is sent to the Mac.
+
+### Added — iPad client
+- **No app to install**: the screen is shown in Safari, down to iOS 9 (iPad 2).
+- **Full screen** from the Home Screen icon.
+- **Keep awake**: after one tap the iPad stays on while the Mac is streaming.
+
+### Added — Mac app
+- **Menu bar app** with no Dock icon.
+- **Connect by QR code** or by copying the URL.
+- **Access token** required on every request, stored in a file readable only by the user.
+- **Start at login**.
+
+### Added — Build
+- `run.sh` builds and opens the app; `./run.sh --selftest` runs the built-in tests.
+- `release.sh` builds a universal DMG, signed and notarized with your Developer ID.
+
+### Requirements
+- macOS 14 or later.
+- The picture travels over plain HTTP: use it on a trusted local network only.
+- Uses a private Apple API for the virtual display, which a macOS update can break.

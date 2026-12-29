@@ -1,0 +1,6 @@
+.token
+*.app
+*.dmg
+build/
+.omega/
+.DS_Store
