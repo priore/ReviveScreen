@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.1] - 2026-12-29
+
+### Fixed
+- **Display sleep**: ReviveScreen no longer quits when the Mac's display goes to sleep.
+- **Capture restart**: streaming to the iPad resumes by itself after the display wakes, or after other unexpected capture stops.
+- If you stop the screen capture yourself from macOS, it stays stopped.
+
 ## [1.0.0] - 2026-12-29
 
 First public release.

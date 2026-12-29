@@ -371,22 +371,37 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        print("capture stopped: \(error). Restart ReviveScreen.")
-        exit(1)
+        print("capture stopped: \(error)")
+        Task { @MainActor in
+            guard stream === scStream else { return }
+            scStream = nil
+            if (error as? SCStreamError)?.code == .userStopped { captureStoppedByUser = true }
+        }
     }
 }
 
 let capture = Capture()
 var scStream: SCStream? // strong refs: stream and output must outlive the task
+var captureStarting = false
+var captureStarted = false // true after the first successful start
+var captureStoppedByUser = false
+var captureParams: (res: Resolution, mirror: Bool)? // session parameters, reused on restart
 
 func startCapture(_ id: CGDirectDisplayID, _ res: Resolution, mirror: Bool) {
-    Task {
+    captureStarting = true
+    captureParams = (res, mirror)
+    Task { @MainActor in
+        defer { captureStarting = false }
         var disp: SCDisplay?
         for _ in 0..<10 {
             if let c = try? await SCShareableContent.current, let d = c.displays.first(where: { $0.displayID == id }) { disp = d; break }
             try? await Task.sleep(nanoseconds: 500_000_000)
         }
-        guard let d = disp else { die("display not found by ScreenCaptureKit") }
+        guard let d = disp else {
+            if !captureStarted { die("display not found by ScreenCaptureKit") }
+            print("display not found by ScreenCaptureKit")
+            return
+        }
         let cfg = SCStreamConfiguration()
         // mirror: fit the main display's aspect inside the chosen size; the page centers it
         let out = mirror ? res.fitting(width: d.width, height: d.height) : res
@@ -400,9 +415,14 @@ func startCapture(_ id: CGDirectDisplayID, _ res: Resolution, mirror: Bool) {
         do {
             let s = SCStream(filter: SCContentFilter(display: d, excludingWindows: []), configuration: cfg, delegate: capture)
             try s.addStreamOutput(capture, type: .screen, sampleHandlerQueue: DispatchQueue(label: "revivescreen.cap"))
-            try await s.startCapture()
             scStream = s
-        } catch { die("capture start failed: \(error)") }
+            try await s.startCapture()
+            captureStarted = true
+        } catch {
+            scStream = nil
+            if !captureStarted { die("capture start failed: \(error)") }
+            print("capture start failed: \(error)")
+        }
     }
 }
 
@@ -511,4 +531,14 @@ if CGPreflightScreenCaptureAccess() {
     _ = CGRequestScreenCaptureAccess()
     print("Screen Recording permission missing. Grant it to ReviveScreen in System Settings > Privacy & Security > Screen Recording, then restart. HTTP server runs without capture.")
 }
+func restartCapture() {
+    // while the physical display sleeps ScreenCaptureKit would only fail: wait for wake
+    guard captureStarted, !captureStarting, scStream == nil, !captureStoppedByUser,
+          CGDisplayIsAsleep(CGMainDisplayID()) == 0, let p = captureParams else { return }
+    guard let id = p.mirror ? CGMainDisplayID() : vdisplay?.displayID else { return }
+    startCapture(id, p.res, mirror: p.mirror)
+}
+// the stream stops at display sleep; the timer covers other stops and a display not ready at wake
+NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { _ in restartCapture() }
+Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { _ in restartCapture() }
 NSApplication.shared.run()
