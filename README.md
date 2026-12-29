@@ -13,7 +13,7 @@
 [![Last commit](https://img.shields.io/github/last-commit/priore/ReviveScreen)](https://github.com/priore/ReviveScreen/commits)
 [![Discussions](https://img.shields.io/github/discussions/priore/ReviveScreen)](https://github.com/priore/ReviveScreen/discussions)
 
-Give an old iPad a second life: use it as an extended or mirrored display for your Mac. The iPad needs only Safari (designed for an iPad 2 on iOS 9), nothing to install. View only: no touch input is sent to the Mac.
+Give an old iPad a second life: use it as an extended or mirrored display for your Mac. The iPad needs only Safari (designed for an iPad 2 on iOS 9), nothing to install. Optional touch control: tap, scroll, drag and zoom on the iPad control the Mac. Off by default.
 
 <!-- Photo placeholder: add docs/ipad2.jpg (an iPad 2 showing the Mac display) and link it here. -->
 
@@ -42,6 +42,9 @@ I had an old iPad 2 lying around and wanted to use it as a screen for my Mac. I 
 - **Mirror Main Display**: the iPad shows your main screen, scaled to fit.
 - **Resolution**: 1024x768 (default), 1280x800, 1366x1024, 1334x750.
 - **Start at Login**: move the app to a permanent place (for example `/Applications`) before enabling it.
+- **Allow iPad Touch Control**: off by default. Open the page on the iPad first, and only one iPad may be connected. Allow ReviveScreen in System Settings > Privacy & Security > Accessibility, then reopen the app. The choice is remembered. If the iPad's IP address changes, turn it off and on again. The first tap after loading the page only keeps the screen on. Touches move the Mac's own pointer.
+  - Gestures: tap to click, tap twice to double-click, one-finger swipe to scroll, hold then lift to right-click, hold then move to drag, pinch to zoom.
+  - Pinch sends Command + keypad plus or minus to the frontmost app, which may not be the one under your fingers.
 - **Quit**: stops streaming; the virtual display disappears.
 
 Changing mode or resolution restarts the app.
@@ -50,6 +53,9 @@ Changing mode or resolution restarts the app.
 
 - Plain HTTP: anyone who can sniff the network can read the token and your screen. Use it **only on a trusted LAN**, and never expose port 8765 to the internet.
 - In mirror mode, everything on your main screen is streamed.
+- With touch control on, someone who can intercept or tamper with traffic on the network could control the Mac, not only see the screen.
+- The IP check is not authentication. Anyone holding the iPad with the page open controls the Mac.
+- Turn touch control off when you do not need it.
 - The 8-digit token is stored in `~/Library/Application Support/ReviveScreen/.token`. To change it, delete that file and restart the app.
 
 ## Private API caveat

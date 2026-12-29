@@ -13,7 +13,7 @@ func die(_ m: String) -> Never { fputs("ReviveScreen: \(m)\n", stderr); exit(1) 
 
 // MARK: request parsing
 
-enum Route: Equatable { case page, stream(String), ping(String), video, icon, forbidden, notFound, badRequest } // payload: page-chosen stream id (t)
+enum Route: Equatable { case page, stream(String), ping(String), touch(String), video, icon, forbidden, notFound, badRequest } // payload: page-chosen stream id (t)
 
 enum RangeResult: Equatable { case full, partial(Int, Int) /* inclusive */, unsatisfiable }
 
@@ -45,12 +45,13 @@ func parseRange(_ header: String?, size: Int) -> RangeResult {
 func parseRoute(_ head: String, token: String) -> Route {
     let line = head.components(separatedBy: "\r\n")[0]
     let p = line.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
-    guard p.count == 3, p[0] == "GET", p[1].hasPrefix("/"), p[2].hasPrefix("HTTP/"),
-          let uc = URLComponents(string: p[1]) else { return .badRequest }
+    guard p.count == 3, p[0] == "GET" || p[0] == "POST", p[1].hasPrefix("/"), p[2].hasPrefix("HTTP/"),
+          let uc = URLComponents(string: p[1]), p[0] == "GET" || uc.path == "/touch" else { return .badRequest }
     if uc.path == "/v/\(token).mp4" { return .video } // token in the path: video element sends no query
     if uc.path == "/i/\(token).png" { return .icon } // token in the path, like the video: no query string
     guard uc.queryItems?.first(where: { $0.name == "k" })?.value == token else { return .forbidden }
     let id = uc.queryItems?.first(where: { $0.name == "t" })?.value ?? ""
+    if p[0] == "POST" { return .touch(id) }
     switch uc.path {
     case "/": return .page
     case "/stream": return .stream(id)
@@ -71,6 +72,11 @@ func selftest() {
     precondition(r("GET /nope HTTP/1.1") == .forbidden)
     precondition(r("GET /nope?k=\(t) HTTP/1.1") == .notFound)
     precondition(r("POST /?k=\(t) HTTP/1.1") == .badRequest)
+    precondition(r("POST /touch?k=\(t)&t=123 HTTP/1.1") == .touch("123"))
+    precondition(r("POST /touch?k=12345679&t=123 HTTP/1.1") == .forbidden)
+    precondition(r("POST /ping?k=\(t) HTTP/1.1") == .badRequest)
+    precondition(r("PUT /touch?k=\(t) HTTP/1.1") == .badRequest)
+    precondition(r("GET /touch?k=\(t) HTTP/1.1") == .notFound)
     precondition(r("garbage") == .badRequest)
     precondition(r("GET /?k=\(t)") == .badRequest)
     precondition(r("GET /v/\(t).mp4 HTTP/1.1") == .video)
@@ -105,6 +111,7 @@ func selftest() {
     precondition(parseRange("bytes=-99999999999999999999", size: 100) == .partial(0, 99))
     selftestToken()
     selftestSettings()
+    selftestTouch()
 }
 
 // 10 s black H.264 baseline + silent AAC (ffmpeg): the iPad stays awake while it plays.
@@ -201,7 +208,13 @@ final class Server {
     var latest: Data?
     var seq = 0
     var listener: NWListener?
-    init(token: String) { self.token = token }
+    let localName: String
+    let touch: TouchControl
+    init(token: String, localName: String) {
+        self.token = token
+        self.localName = localName
+        touch = TouchControl(queue: queue)
+    }
 
     func start() {
         let tcp = NWProtocolTCP.Options()
@@ -234,6 +247,7 @@ final class Server {
         if cl.done { return }
         cl.done = true
         clients[ObjectIdentifier(cl)] = nil
+        if cl.isStream { touch.streamDropped(cl.streamID) }
         cl.conn.cancel()
     }
 
@@ -245,8 +259,8 @@ final class Server {
                 cl.buf.append(d)
                 if cl.buf.count > 8192 { self.drop(cl); return }
                 if let r = cl.buf.range(of: Data("\r\n\r\n".utf8)) {
-                    cl.headerDone = true
-                    self.handle(cl, String(decoding: cl.buf[..<r.lowerBound], as: UTF8.self))
+                    // false only while a touch body is incomplete: the header deadline and EOF drop then cover it too
+                    cl.headerDone = self.handle(cl, String(decoding: cl.buf[..<r.lowerBound], as: UTF8.self), cl.buf[r.upperBound...])
                 }
             }
             if eof && (cl.isStream || !cl.headerDone) { self.drop(cl); return }
@@ -254,11 +268,43 @@ final class Server {
         }
     }
 
-    func handle(_ cl: Client, _ head: String) {
+    // Touch needs the stream of this id to be alive and both to come from the allowed iPad.
+    func mayTouch(_ cl: Client, _ id: String) -> Bool {
+        guard let ip = touch.allowedIP, clientIP(cl.conn) == ip else { return false }
+        return clients.values.contains { $0.isStream && $0.streamID == id && clientIP($0.conn) == ip }
+    }
+
+    // false: wait for the rest of the body
+    func handleTouch(_ cl: Client, _ id: String, _ head: String, _ body: Data) -> Bool {
+        let names: [String?] = [nil] + lanIPs() // the Mac may have Ethernet and Wi-Fi addresses
+        guard mayTouch(cl, id), names.contains(where: { touchHeadersOK(head, localName: localName, lanIP: $0) }),
+              touch.display != nil else {
+            reply(cl, 403, "Forbidden", "text/plain", "forbidden")
+            return true
+        }
+        switch touchBodyLength(head) {
+        case .bad: reply(cl, 400, "Bad Request", "text/plain", "bad request")
+        case .tooLarge: reply(cl, 413, "Payload Too Large", "text/plain", "too large")
+        case .ok(let n):
+            if body.count < n { return false }
+            let admitted = touch.admit()
+            let events = parseTouch(body.prefix(n))
+            if let events { touch.apply(id, events, admitted: admitted) }
+            if !admitted { reply(cl, 429, "Too Many Requests", "text/plain", "too many requests") }
+            else if events == nil { reply(cl, 400, "Bad Request", "text/plain", "bad request") }
+            else { reply(cl, 200, "OK", "text/plain", "ok") }
+        }
+        return true
+    }
+
+    // false: the request is not complete yet
+    func handle(_ cl: Client, _ head: String, _ body: Data) -> Bool {
         switch parseRoute(head, token: token) {
         case .page: reply(cl, 200, "OK", "text/html; charset=utf-8", pageHTML(token))
-        case .ping(let id): // "0" tells the page its stream is gone (drop or server restart)
-            reply(cl, 200, "OK", "text/plain", clients.values.contains { $0.isStream && $0.streamID == id } ? "1" : "0")
+        case .ping(let id): // "0" tells the page its stream is gone (drop or server restart), "2" that it may send touches
+            let alive = clients.values.contains { $0.isStream && $0.streamID == id }
+            reply(cl, 200, "OK", "text/plain", mayTouch(cl, id) ? "2" : alive ? "1" : "0")
+        case .touch(let id): return handleTouch(cl, id, head, body)
         case .forbidden: // delay slows guessing of the short key (max 16 clients at once)
             queue.asyncAfter(deadline: .now() + 1) { [weak self, weak cl] in
                 if let self, let cl, !cl.done { self.reply(cl, 403, "Forbidden", "text/plain", "forbidden") }
@@ -281,6 +327,7 @@ final class Server {
             cl.streamID = id
             send(cl, Data("HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n--frame\r\n".utf8), close: false)
         }
+        return true
     }
 
     func reply(_ cl: Client, _ code: Int, _ reason: String, _ type: String, _ body: String) {
@@ -334,10 +381,10 @@ func pageHTML(_ token: String) -> String {
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <link rel="apple-touch-icon" sizes="180x180" href="/i/__T__.png">
     <title>ReviveScreen</title>
-    <style>html,body{margin:0;background:#000;height:100%;overflow:hidden}img{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain}#w{position:absolute;top:0;left:0;width:1px;height:1px;opacity:0.01}#h{position:fixed;bottom:12px;left:0;right:0;text-align:center;color:#fff;opacity:0.5;font:14px sans-serif}</style></head>
+    <style>html,body{margin:0;background:#000;height:100%;overflow:hidden}img{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;-webkit-touch-callout:none;-webkit-user-select:none}#w{position:absolute;top:0;left:0;width:1px;height:1px;opacity:0.01;pointer-events:none}#h{position:fixed;bottom:12px;left:0;right:0;text-align:center;color:#fff;opacity:0.5;font:14px sans-serif;pointer-events:none}</style></head>
     <body><img id="v"><video id="w" loop preload="auto" webkit-playsinline playsinline src="/v/__T__.mp4"></video><div id="h">Tap to keep the screen on</div>
     <script>
-    var K="__T__",img=document.getElementById("v"),vid=document.getElementById("w"),hint=document.getElementById("h"),S,alive=true;
+    var K="__T__",img=document.getElementById("v"),vid=document.getElementById("w"),hint=document.getElementById("h"),S,alive=true,touchOn=false;
     function load(){S=Date.now();img.src="/stream?k="+K+"&t="+S;}
     function play(){try{var p=vid.play();if(p&&p.catch){p.catch(function(){});}}catch(e){}}
     function pause(){try{vid.pause();}catch(e){}}
@@ -351,17 +398,144 @@ func pageHTML(_ token: String) -> String {
       var x=new XMLHttpRequest();
       x.open("GET","/ping?k="+K+"&t="+S);
       x.timeout=2500;
-      x.ontimeout=function(){alive=false;pause();};
-      x.onerror=function(){alive=false;pause();};
+      x.ontimeout=function(){alive=false;off();pause();};
+      x.onerror=function(){alive=false;off();pause();};
       x.onload=function(){
-        if(x.status!==200){alive=false;pause();return;}
-        if(x.responseText==="1"){
+        if(x.status!==200){alive=false;off();pause();return;}
+        if(x.responseText==="2"){touchOn=true;}else{off();}
+        if(touchOn||x.responseText==="1"){
           alive=true;
           if(vid.paused){hint.style.display="block";if(vid.error){try{vid.load();}catch(e){}}play();}
         }else{alive=false;pause();load();}
       };
       x.send();
     },3000);
+    // touch control. mode: "" idle, wait, hold, scroll, drag, pinch, dead (ignore until all fingers are up)
+    var q=[],seq=0,busy=false,sentMove=0,wait=0,mode="",finger=null,sx,sy,su,sv,lastU,lastV,hold=0,press=0,base=0,firstTap=true,skip=false;
+    function push(k,u,v){
+      var e={k:k,u:u,v:v};
+      if((k==="m"||k==="s")&&q.length&&q[q.length-1].k===k){q[q.length-1]=e;}else{q.push(e);}
+      lastU=u;lastV=v;
+      clearTimeout(hold);
+      if(mode==="drag"){hold=setTimeout(still,300);}
+      pump();
+    }
+    // the Mac releases a press after 2 s of silence
+    function still(){if(touchOn&&mode==="drag"){push("m",lastU,lastV);}}
+    // ends the current gesture; only a drag holds a button on the Mac
+    function stop(next){
+      var was=mode;
+      mode=next;
+      clearTimeout(press);clearTimeout(hold);
+      if(was==="drag"){push("u",lastU,lastV);}
+    }
+    function off(){touchOn=false;q=[];mode="dead";clearTimeout(press);clearTimeout(hold);}
+    function pump(){
+      if(busy||!q.length){return;}
+      var now=Date.now(),b,body="",i,x;
+      if(q.length===1&&(q[0].k==="m"||q[0].k==="s")&&now-sentMove<33){
+        if(!wait){wait=setTimeout(function(){wait=0;pump();},33-(now-sentMove));}
+        return;
+      }
+      b=q.splice(0,16);
+      for(i=0;i<b.length;i++){
+        if(b[i].k==="m"||b[i].k==="s"){sentMove=now;}
+        seq++;
+        body+=seq+" "+b[i].k+" "+b[i].u+" "+b[i].v+"\\n";
+      }
+      x=new XMLHttpRequest();
+      busy=true;
+      x.open("POST","/touch?k="+K+"&t="+S);
+      x.setRequestHeader("X-ReviveScreen","1");
+      x.timeout=2500;
+      x.ontimeout=x.onerror=function(){busy=false;q=[];};
+      x.onload=function(){
+        busy=false;
+        if(x.status===403){off();}else if(x.status!==200){q=[];}
+        pump();
+      };
+      x.send(body);
+    }
+    // position on the picture as [u,v]; null without a picture, or in the black bars when inside is set
+    function at(t,inside){
+      var r=img.getBoundingClientRect(),w=img.naturalWidth,h=img.naturalHeight,k,u,v;
+      if(!w||!h||!r.width||!r.height){return null;}
+      k=Math.min(r.width/w,r.height/h);
+      u=(t.clientX-r.left-(r.width-w*k)/2)/(w*k);
+      v=(t.clientY-r.top-(r.height-h*k)/2)/(h*k);
+      if(inside&&(u<0||u>1||v<0||v>1)){return null;}
+      return [Math.max(0,Math.min(1,u)).toFixed(5),Math.max(0,Math.min(1,v)).toFixed(5)];
+    }
+    function mine(e){
+      var i;
+      for(i=0;i<e.changedTouches.length;i++){if(e.changedTouches[i].identifier===finger){return e.changedTouches[i];}}
+      return null;
+    }
+    function far(dx,dy){return Math.sqrt(dx*dx+dy*dy);}
+    function gap(l){return far(l[0].clientX-l[1].clientX,l[0].clientY-l[1].clientY);}
+    function pinch(l){
+      var d,k,p;
+      if(l.length!==2){return;}
+      d=gap(l);
+      if(!d){return;}
+      if(!base){base=d;return;}
+      if(d/base>=1.2){k="i";}else if(d/base<=1/1.2){k="o";}else{return;}
+      p=at({clientX:(l[0].clientX+l[1].clientX)/2,clientY:(l[0].clientY+l[1].clientY)/2},false);
+      if(p){base=d;push(k,p[0],p[1]);}
+    }
+    img.addEventListener("touchstart",function(e){
+      var t,p,fresh=e.touches.length===e.changedTouches.length;
+      if(!touchOn){return;}
+      if(fresh){stop("");skip=false;}
+      // the first tap on a paused video only starts it, so it stays a plain tap
+      if(firstTap&&fresh&&e.touches.length===1&&vid.paused&&!vid.error){firstTap=false;skip=true;return;}
+      e.preventDefault();
+      if(skip){return;}
+      if(e.touches.length===2&&mode!=="drag"&&mode!=="dead"){stop("pinch");base=gap(e.touches);return;}
+      if(e.touches.length!==1){stop("dead");return;}
+      t=e.changedTouches[0];
+      p=at(t,true);
+      if(p){
+        finger=t.identifier;sx=t.clientX;sy=t.clientY;su=p[0];sv=p[1];
+        mode="wait";
+        press=setTimeout(function(){if(mode==="wait"){mode="hold";}},400);
+      }
+    },false);
+    img.addEventListener("touchmove",function(e){
+      var t,p;
+      if(!touchOn||skip){return;}
+      e.preventDefault();
+      if(mode==="pinch"){pinch(e.touches);return;}
+      t=mine(e);
+      p=t&&at(t,false);
+      if(!p){return;}
+      if(mode==="wait"||mode==="hold"){
+        if(far(t.clientX-sx,t.clientY-sy)<=10){return;}
+        clearTimeout(press);
+        if(mode==="wait"){mode="scroll";push("b",su,sv);}else{mode="drag";push("d",su,sv);}
+      }
+      if(mode==="scroll"){push("s",p[0],p[1]);}else if(mode==="drag"){push("m",p[0],p[1]);}
+    },false);
+    img.addEventListener("touchend",function(e){
+      var t,p;
+      if(!touchOn||skip){return;}
+      e.preventDefault();
+      if(mode==="pinch"){stop("dead");return;}
+      t=mine(e);
+      if(!t||mode==="dead"){return;}
+      p=at(t,false);
+      if(mode==="wait"){push("c",su,sv);}
+      else if(mode==="hold"){push("r",su,sv);}
+      else if(mode==="scroll"&&p&&(p[0]!==lastU||p[1]!==lastV)){push("s",p[0],p[1]);}
+      else if(mode==="drag"&&p){lastU=p[0];lastV=p[1];}
+      stop("");
+    },false);
+    img.addEventListener("touchcancel",function(e){
+      if(!touchOn||skip){return;}
+      e.preventDefault();
+      stop("dead");
+    },false);
+    img.addEventListener("gesturestart",function(e){if(touchOn){e.preventDefault();}},false);
     </script></body></html>
     """
     return h.replacingOccurrences(of: "__T__", with: token)
@@ -394,15 +568,20 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
 }
 
 let capture = Capture()
-var scStream: SCStream? // strong refs: stream and output must outlive the task
+var scStream: SCStream? { // strong refs: stream and output must outlive the task
+    didSet { // touches map onto the captured display, and only while it is captured
+        let id = scStream == nil ? nil : captureParams?.id
+        server.queue.async { server.touch.display = id }
+    }
+}
 var captureStarting = false
 var captureStarted = false // true after the first successful start
 var captureStoppedByUser = false
-var captureParams: (res: Resolution, mirror: Bool)? // session parameters, reused on restart
+var captureParams: (res: Resolution, mirror: Bool, id: CGDirectDisplayID)? // session parameters, reused on restart
 
 func startCapture(_ id: CGDirectDisplayID, _ res: Resolution, mirror: Bool) {
     captureStarting = true
-    captureParams = (res, mirror)
+    captureParams = (res, mirror, id)
     Task { @MainActor in
         defer { captureStarting = false }
         var disp: SCDisplay?
@@ -446,11 +625,11 @@ let token = loadToken(dir: support, legacy: Bundle.main.bundleURL.deletingLastPa
 let settings = Settings(.standard)
 _ = NSApplication.shared
 NSApplication.shared.setActivationPolicy(.accessory)
-let server = Server(token: token)
-server.start()
-
 var host = ProcessInfo.processInfo.hostName
 host = (host.split(separator: ".").first.map(String.init) ?? host) + ".local"
+let server = Server(token: token, localName: host)
+server.start()
+
 func lanIPs() -> [String] {
     var out: [String] = []
     var head: UnsafeMutablePointer<ifaddrs>?
@@ -477,6 +656,8 @@ fflush(stdout)
 final class Menu: NSObject, NSMenuDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let loginItem = NSMenuItem(title: "Start at Login", action: #selector(toggleLogin), keyEquivalent: "")
+    let touchItem = NSMenuItem(title: "Allow iPad Touch Control", action: #selector(toggleTouch), keyEquivalent: "")
+    static let touchKey = "touchIP" // the only iPad allowed to control the Mac; absent = off
     init(_ urls: [String]) {
         super.init()
         item.button?.image = NSImage(systemSymbolName: "ipad.landscape", accessibilityDescription: "ReviveScreen")
@@ -514,13 +695,45 @@ final class Menu: NSObject, NSMenuDelegate {
         m.addItem(res)
         loginItem.target = self
         m.addItem(loginItem)
+        touchItem.target = self
+        m.addItem(touchItem)
+        refreshTouch()
         m.delegate = self
         m.addItem(.separator())
         m.addItem(NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         item.menu = m
     }
     // the user can change login items in System Settings at any time
-    func menuNeedsUpdate(_ menu: NSMenu) { loginItem.state = loginState() }
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        loginItem.state = loginState()
+        refreshTouch()
+    }
+    // active only with a saved address and the Accessibility permission
+    func refreshTouch() {
+        let saved = UserDefaults.standard.string(forKey: Self.touchKey)
+        let active = CGPreflightPostEventAccess() ? saved : nil
+        server.queue.async { server.touch.allowedIP = active }
+        touchItem.title = "Allow iPad Touch Control" + (saved.map { " (\($0))" } ?? "")
+        touchItem.state = active != nil ? .on : saved != nil ? .mixed : .off
+        item.button?.image = NSImage(systemSymbolName: active != nil ? "hand.tap.fill" : "ipad.landscape", accessibilityDescription: "ReviveScreen")
+    }
+    @objc func toggleTouch() {
+        if UserDefaults.standard.string(forKey: Self.touchKey) != nil {
+            UserDefaults.standard.removeObject(forKey: Self.touchKey)
+        } else {
+            let ips = server.queue.sync { Set(server.clients.values.filter(\.isStream).compactMap { clientIP($0.conn) }) }
+            guard ips.count == 1, let ip = ips.first else {
+                showAlert("Cannot allow touch control", ips.isEmpty ? "Open the page on the iPad first." : "More than one device is showing the page. Close it on all but the iPad.")
+                return
+            }
+            UserDefaults.standard.set(ip, forKey: Self.touchKey)
+            if !CGPreflightPostEventAccess() {
+                _ = CGRequestPostEventAccess()
+                showAlert("Permission needed", "Allow ReviveScreen in System Settings > Privacy & Security > Accessibility, then reopen the app.")
+            }
+        }
+        refreshTouch()
+    }
     @objc func toggleLogin() { toggleStartAtLogin() }
     @objc func chooseMode(_ i: NSMenuItem) {
         guard let v = i.representedObject as? String, v != settings.mode.rawValue else { return }
@@ -554,4 +767,8 @@ func restartCapture() {
 // the stream stops at display sleep; the timer covers other stops and a display not ready at wake
 NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { _ in restartCapture() }
 Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { _ in restartCapture() }
+// never leave the mouse button down behind
+NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { _ in
+    server.queue.sync { server.touch.release() }
+}
 NSApplication.shared.run()

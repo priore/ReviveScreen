@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.0] - 2026-12-30
+
+### Added
+- Optional touch control from the iPad. Off by default; the setting is remembered.
+- Gestures: tap (click), double tap (double click), swipe (scroll), hold and lift (right click), hold and move (drag), pinch (zoom with Command + keypad plus or minus).
+- Touch control is tied to one iPad's IP address and needs the Accessibility permission.
+
 ## [1.1.0] - 2026-12-29
 
 ### Added
