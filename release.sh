@@ -18,7 +18,7 @@ cp Info.plist "$app/Contents/Info.plist"
 mkdir -p "$app/Contents/Resources"
 cp AppIcon.icns "$app/Contents/Resources/"
 for arch in arm64 x86_64; do
-  swiftc -O -swift-version 5 -target "$arch-apple-macos14.0" -import-objc-header bridge.h main.swift Settings.swift Touch.swift -o "build/$arch"
+  swiftc -O -swift-version 5 -target "$arch-apple-macos14.0" -import-objc-header bridge.h main.swift Settings.swift Touch.swift Auth.swift -o "build/$arch"
 done
 lipo -create build/arm64 build/x86_64 -output "$app/Contents/MacOS/ReviveScreen"
 codesign --force --options runtime --timestamp --sign "$id" "$app"

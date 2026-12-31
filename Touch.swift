@@ -4,10 +4,21 @@ import CoreGraphics
 import AppKit
 
 struct TouchEvent: Equatable {
-    enum Kind: String { case down = "d", move = "m", up = "u", click = "c", rightClick = "r", scrollBegin = "b", scrollTo = "s", zoomIn = "i", zoomOut = "o" }
+    enum Kind: String { case down = "d", press = "p", hover = "h", wheel = "w", text = "t", key = "k", move = "m", up = "u", click = "c", rightClick = "r", scrollBegin = "b", scrollTo = "s", zoomIn = "i", zoomOut = "o" }
     let n: Int
     let kind: Kind
     let u, v: Double
+    var a = 0, b = 0 // wheel: dx, dy; text: code point; key: key code, modifier mask
+}
+
+// Mac virtual key codes the network may post: typing, editing, navigation, function and keypad keys. No modifiers or media keys.
+let allowedKeys: Set<Int> = Set(0...51).union([53, 65, 67, 69, 75, 76, 78, 81, 82, 83, 84, 85, 86, 87, 88, 89, 91, 92,
+    96, 97, 98, 99, 100, 101, 103, 109, 111, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126])
+let maxWheel = 2000
+
+// The saved permission survives only while its meaning does: an address without a password, "*" with one.
+func keptPermission(_ saved: String?, locked: Bool) -> String? {
+    saved.flatMap { ($0 == "*") == locked ? $0 : nil }
 }
 
 func parseTouch(_ body: Data) -> [TouchEvent]? {
@@ -18,10 +29,27 @@ func parseTouch(_ body: Data) -> [TouchEvent]? {
     var out: [TouchEvent] = []
     for line in lines {
         let p = line.split(separator: " ", omittingEmptySubsequences: false)
-        guard p.count == 4, let n = Int(p[0]), n > 0, let k = TouchEvent.Kind(rawValue: String(p[1])),
+        guard p.count >= 4, let n = Int(p[0]), n > 0, let k = TouchEvent.Kind(rawValue: String(p[1])),
               let u = Double(p[2]), let v = Double(p[3]),
               u.isFinite, v.isFinite, (0...1).contains(u), (0...1).contains(v) else { return nil }
-        out.append(TouchEvent(n: n, kind: k, u: u, v: v))
+        var e = TouchEvent(n: n, kind: k, u: u, v: v)
+        switch k {
+        case .wheel:
+            guard p.count == 6, let dx = Int(p[4]), let dy = Int(p[5]),
+                  (-maxWheel...maxWheel).contains(dx), (-maxWheel...maxWheel).contains(dy) else { return nil }
+            (e.a, e.b) = (dx, dy)
+        case .text:
+            guard p.count == 5, p[4].utf8.count <= 6, p[4].allSatisfy(\.isHexDigit), let c = UInt32(p[4], radix: 16),
+                  let scalar = Unicode.Scalar(c), scalar.properties.generalCategory != .control else { return nil }
+            e.a = Int(c)
+        case .key:
+            guard p.count == 6, let code = Int(p[4]), let mods = Int(p[5]),
+                  allowedKeys.contains(code), (0...15).contains(mods) else { return nil }
+            (e.a, e.b) = (code, mods)
+        default:
+            guard p.count == 4 else { return nil }
+        }
+        out.append(e)
     }
     return out
 }
@@ -29,7 +57,7 @@ func parseTouch(_ body: Data) -> [TouchEvent]? {
 enum TouchLength: Equatable { case ok(Int), bad, tooLarge }
 
 // `name` must be lowercase; `head` is the request head as passed to Server.handle.
-private func headerValues(_ head: String, _ name: String) -> [String] {
+func headerValues(_ head: String, _ name: String) -> [String] {
     head.components(separatedBy: "\r\n").dropFirst().compactMap { line in
         guard let i = line.firstIndex(of: ":"),
               line[..<i].trimmingCharacters(in: .whitespaces).lowercased() == name else { return nil }
@@ -76,14 +104,15 @@ func clientIP(_ c: NWConnection) -> String? {
 }
 
 final class TouchControl {
-    enum Phase: Equatable { case down, drag, up, rightDown, rightUp, move, scroll, key(CGKeyCode) }
-    private struct Press { let stream: String; var last: CGPoint; let bounds: CGRect }
+    enum Phase: Equatable { case down, drag, up, rightDown, rightUp, move, scroll, key(CGKeyCode), stroke(CGKeyCode, Int), text(Unicode.Scalar) }
+    private struct Press { let stream: String; var last: CGPoint; let bounds: CGRect; var state = 1 }
     private struct Scroll { let stream: String; let begin: CGPoint; var last: CGPoint; let bounds: CGRect }
 
     static let timeout = 2.0
     static let maxRate = 60
     static let doubleClickDistance = 30.0
     // Keypad keys do not depend on the keyboard layout. The only keys ever posted: the network never selects one.
+    // (Keyboard input does select keys, but only from allowedKeys.)
     static let zoomInKey: CGKeyCode = 0x45
     static let zoomOutKey: CGKeyCode = 0x4E
 
@@ -130,6 +159,25 @@ final class TouchControl {
                 k?.post(tap: .cghidEventTap)
             }
             return
+        case .stroke(let code, let mods):
+            let all: [CGEventFlags] = [.maskShift, .maskControl, .maskAlternate, .maskCommand]
+            var flags: CGEventFlags = []
+            for (bit, flag) in all.enumerated() where mods & (1 << bit) != 0 { flags.insert(flag) }
+            for isDown in [true, false] {
+                let k = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: isDown)
+                k?.flags = isDown ? flags : [] // no modifier stays held
+                k?.post(tap: .cghidEventTap)
+            }
+            return
+        case .text(let scalar):
+            let units = Array(String(Character(scalar)).utf16)
+            for isDown in [true, false] {
+                let k = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: isDown)
+                k?.flags = []
+                k?.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+                k?.post(tap: .cghidEventTap)
+            }
+            return
         case .down: e = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: p, mouseButton: .left)
         case .drag: e = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: p, mouseButton: .left)
         case .up: e = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: p, mouseButton: .left)
@@ -156,6 +204,7 @@ final class TouchControl {
 
     // Not admitted: only an `up` may act, so a flooded client cannot leave the button down.
     func apply(_ stream: String, _ events: [TouchEvent], admitted: Bool) {
+        guard allowedIP != nil else { return } // remote control is off: no input of any kind
         for e in events where admitted || e.kind == .up {
             guard e.n > (lastN[stream] ?? 0) else { continue }
             lastN[stream] = e.n
@@ -172,31 +221,47 @@ final class TouchControl {
             case .move:
                 guard var pr = press, pr.stream == stream else { continue }
                 let p = touchPoint(e.u, e.v, pr.bounds)
-                post(.drag, p, 1, 0, 0)
+                post(.drag, p, pr.state, 0, 0)
+                // a real drag is not the first half of a double click
+                if let c = lastClick[stream], hypot(p.x - c.point.x, p.y - c.point.y) > TouchControl.doubleClickDistance { lastClick[stream] = nil }
                 pr.last = p
                 press = pr
                 arm()
             case .up:
                 guard let pr = press, pr.stream == stream else { continue }
-                post(.up, touchPoint(e.u, e.v, pr.bounds), 1, 0, 0)
+                post(.up, touchPoint(e.u, e.v, pr.bounds), pr.state, 0, 0)
                 press = nil
                 generation += 1
             case .click:
                 release()
                 guard let d = display else { continue }
-                var p = touchPoint(e.u, e.v, displayBounds(d))
-                let t = now()
-                var state = 1
-                if let prev = lastClick[stream], t - prev.time <= doubleClickInterval,
-                   hypot(p.x - prev.point.x, p.y - prev.point.y) <= TouchControl.doubleClickDistance {
-                    p = prev.point
-                    state = 2
-                    lastClick[stream] = nil // a third click starts again at 1
-                } else {
-                    lastClick[stream] = (t, p)
-                }
+                let (p, state) = countClick(stream, touchPoint(e.u, e.v, displayBounds(d)))
                 post(.down, p, state, 0, 0)
                 post(.up, p, state, 0, 0)
+            case .press: // mouse button down; "u" releases it
+                release()
+                guard let d = display else { continue }
+                let b = displayBounds(d)
+                let (p, state) = countClick(stream, touchPoint(e.u, e.v, b))
+                post(.down, p, state, 0, 0)
+                press = Press(stream: stream, last: p, bounds: b, state: state)
+                arm()
+            case .hover:
+                guard press == nil, let d = display else { continue }
+                post(.move, touchPoint(e.u, e.v, displayBounds(d)), 1, 0, 0)
+            case .wheel:
+                guard let d = display else { continue }
+                let p = touchPoint(e.u, e.v, displayBounds(d))
+                if press == nil { post(.move, p, 1, 0, 0) } // scrolling acts under the pointer
+                post(.scroll, p, 1, e.a, e.b)
+            case .text:
+                guard display != nil, let scalar = Unicode.Scalar(UInt32(e.a)) else { continue }
+                lastClick[stream] = nil
+                post(.text(scalar), .zero, 1, 0, 0)
+            case .key:
+                guard display != nil else { continue }
+                lastClick[stream] = nil
+                post(.stroke(CGKeyCode(e.a), e.b), .zero, 1, 0, 0)
             case .rightClick:
                 release()
                 guard let d = display else { continue }
@@ -230,6 +295,18 @@ final class TouchControl {
         }
     }
 
+    // Second click close in time and place: same point as the first, click state 2.
+    private func countClick(_ stream: String, _ p: CGPoint) -> (CGPoint, Int) {
+        let t = now()
+        if let prev = lastClick[stream], t - prev.time <= doubleClickInterval,
+           hypot(p.x - prev.point.x, p.y - prev.point.y) <= TouchControl.doubleClickDistance {
+            lastClick[stream] = nil // a third click starts again at 1
+            return (prev.point, 2)
+        }
+        lastClick[stream] = (t, p)
+        return (p, 1)
+    }
+
     func streamDropped(_ id: String) {
         lastN[id] = nil
         lastClick[id] = nil
@@ -240,7 +317,7 @@ final class TouchControl {
     func release() {
         scroll = nil
         guard let pr = press else { return }
-        post(.up, pr.last, 1, 0, 0)
+        post(.up, pr.last, pr.state, 0, 0)
         press = nil
         generation += 1
     }
@@ -387,6 +464,7 @@ func selftestTouch() {
     tc.streamDropped("a"); precondition(!tc.isPressed && take() == ["up0,50"])
     held(); tc.allowedIP = "10.0.0.3"; precondition(!tc.isPressed && take() == ["up0,50"])
     held(); tc.allowedIP = nil; precondition(!tc.isPressed && take() == ["up0,50"])
+    tc.allowedIP = "10.0.0.3"
     held(); tc.display = 2; precondition(!tc.isPressed && take() == ["up0,50"])
     held(); tc.display = nil; precondition(!tc.isPressed && take() == ["up0,50"])
     tc.display = 1
@@ -513,4 +591,53 @@ func selftestTouch() {
     _ = take()
     run("a", ev(.zoomIn), ev(.click))
     precondition(take() == ["key(69)0,0"] + click)
+
+    // mouse and keyboard events
+    precondition(parse("1 p 0 0\n2 h 1 1")?.map(\.kind) == [.press, .hover])
+    precondition(parse("1 w 0 0 -5 2000")?.first.map { [$0.a, $0.b] } == [-5, 2000])
+    precondition(parse("1 w 0 0 0 2001") == nil && parse("1 w 0 0 1.5 0") == nil && parse("1 w 0 0 nan 0") == nil && parse("1 w 0 0 1") == nil)
+    precondition(parse("1 t 0 0 1f600")?.first?.a == 0x1F600)
+    for bad in ["0", "a", "7f", "85", "d800", "110000", "+41", "0000041", "zz"] { precondition(parse("1 t 0 0 \(bad)") == nil) }
+    precondition(parse("1 k 0 0 36 15")?.first.map { [$0.a, $0.b] } == [36, 15])
+    precondition(parse("1 k 0 0 55 0") == nil && parse("1 k 0 0 36 16") == nil && parse("1 k 0 0 -1 0") == nil && parse("1 k 0 0 36") == nil)
+    precondition(parse("1 c 0 0 1") == nil)
+
+    tc.release()
+    tc.display = 1
+    log = []
+    t = 100
+    run("a", ev(.press), ev(.up))
+    t = 100.2
+    run("a", ev(.press, 0.625, 0.5), ev(.up, 0.625, 0.5))
+    precondition(take() == ["down0,50", "up0,50", "down0,50x2", "up25,50x2"] && !tc.isPressed)
+    t = 110
+    run("a", ev(.press), ev(.move, 1, 1), ev(.up, 1, 1))
+    t = 110.1
+    run("a", ev(.press)) // after a drag it is a single click again
+    precondition(take() == ["down0,50", "drag99,99", "up99,99", "down0,50"] && tc.isPressed)
+    run("a", ev(.hover, 0, 0)) // no hover while a button is held
+    precondition(take().isEmpty)
+    tc.release()
+    _ = take()
+    run("a", ev(.hover, 0, 0), TouchEvent(n: nextN + 2, kind: .wheel, u: 0.5, v: 0.5, a: 3, b: -4))
+    nextN += 2
+    precondition(take() == ["move-100,0", "move0,50", "scroll0,50:3,-4"])
+    run("a", TouchEvent(n: nextN + 1, kind: .text, u: 0, v: 0, a: 0x41), TouchEvent(n: nextN + 2, kind: .key, u: 0, v: 0, a: 8, b: 9))
+    nextN += 2
+    precondition(take() == ["\(TouchControl.Phase.text("A"))0,0", "stroke(8, 9)0,0"] && !tc.isPressed)
+
+    // remote control off: nothing is posted, whatever the event
+    tc.allowedIP = nil
+    t = 120
+    for kind in ["d", "p", "m", "u", "h", "c", "r", "b", "s", "i", "o", "w", "t", "k"] {
+        let extra = ["w": " 1 1", "t": " 41", "k": " 36 0"][kind] ?? ""
+        nextN += 1
+        tc.apply("a", parse("\(nextN) \(kind) 0.5 0.5\(extra)")!, admitted: true)
+    }
+    precondition(take().isEmpty && !tc.isPressed)
+
+    // turning the password on or off never carries the permission over
+    precondition(keptPermission("10.0.0.2", locked: true) == nil && keptPermission("*", locked: false) == nil)
+    precondition(keptPermission("10.0.0.2", locked: false) == "10.0.0.2" && keptPermission("*", locked: true) == "*")
+    precondition(keptPermission(nil, locked: true) == nil && keptPermission(nil, locked: false) == nil)
 }

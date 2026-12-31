@@ -13,7 +13,7 @@ func die(_ m: String) -> Never { fputs("ReviveScreen: \(m)\n", stderr); exit(1) 
 
 // MARK: request parsing
 
-enum Route: Equatable { case page, stream(String), ping(String), touch(String), video, icon, forbidden, notFound, badRequest } // payload: page-chosen stream id (t)
+enum Route: Equatable { case page, stream(String), ping(String), touch(String), video, icon, login, forbidden, notFound, badRequest } // payload: page-chosen stream id (t)
 
 enum RangeResult: Equatable { case full, partial(Int, Int) /* inclusive */, unsatisfiable }
 
@@ -42,11 +42,24 @@ func parseRange(_ header: String?, size: Int) -> RangeResult {
     return .partial(s, min(e, size - 1))
 }
 
-func parseRoute(_ head: String, token: String) -> Route {
+// locked: a password protects the server. The token grants nothing and the handlers check the session cookie.
+func parseRoute(_ head: String, token: String, locked: Bool = false) -> Route {
     let line = head.components(separatedBy: "\r\n")[0]
     let p = line.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
     guard p.count == 3, p[0] == "GET" || p[0] == "POST", p[1].hasPrefix("/"), p[2].hasPrefix("HTTP/"),
-          let uc = URLComponents(string: p[1]), p[0] == "GET" || uc.path == "/touch" else { return .badRequest }
+          let uc = URLComponents(string: p[1]), p[0] == "GET" || uc.path == "/touch" || (locked && uc.path == "/login") else { return .badRequest }
+    if locked {
+        let id = uc.queryItems?.first(where: { $0.name == "t" })?.value ?? ""
+        if p[0] == "POST" { return uc.path == "/login" ? .login : .touch(id) }
+        switch uc.path {
+        case "/": return .page
+        case "/stream": return .stream(id)
+        case "/ping": return .ping(id)
+        case "/v/clip.mp4": return .video // public: media requests may not carry cookies
+        case "/i/icon.png": return .icon
+        default: return .notFound
+        }
+    }
     if uc.path == "/v/\(token).mp4" { return .video } // token in the path: video element sends no query
     if uc.path == "/i/\(token).png" { return .icon } // token in the path, like the video: no query string
     guard uc.queryItems?.first(where: { $0.name == "k" })?.value == token else { return .forbidden }
@@ -109,9 +122,131 @@ func selftest() {
     precondition(parseRange("bytes=99999999999999999999-", size: 100) == .unsatisfiable)
     precondition(parseRange("bytes=0-99999999999999999999", size: 100) == .partial(0, 99))
     precondition(parseRange("bytes=-99999999999999999999", size: 100) == .partial(0, 99))
+    func l(_ s: String) -> Route { parseRoute(s + "\r\n\r\n", token: t, locked: true) }
+    precondition(l("GET / HTTP/1.1") == .page && l("GET /?k=\(t) HTTP/1.1") == .page)
+    precondition(l("GET /stream?t=1 HTTP/1.1") == .stream("1") && l("GET /ping?t=2 HTTP/1.1") == .ping("2"))
+    precondition(l("POST /login HTTP/1.1") == .login && l("POST /touch?t=3 HTTP/1.1") == .touch("3"))
+    precondition(l("POST /ping HTTP/1.1") == .badRequest && l("GET /login HTTP/1.1") == .notFound)
+    precondition(l("GET /v/clip.mp4 HTTP/1.1") == .video && l("GET /i/icon.png HTTP/1.1") == .icon)
+    precondition(l("GET /v/\(t).mp4 HTTP/1.1") == .notFound)
+    precondition(r("POST /login?k=\(t) HTTP/1.1") == .badRequest && r("GET /v/clip.mp4 HTTP/1.1") == .forbidden)
+    selftestAuth()
+    selftestServer()
     selftestToken()
     selftestSettings()
     selftestTouch()
+}
+
+// Two sessions against the real server code, on connections that are never started: nothing is sent or posted.
+func selftestServer() {
+    let fm = FileManager.default
+    let dir = fm.temporaryDirectory.appendingPathComponent("revivescreen-\(UUID().uuidString)")
+    try! fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: dir) }
+    let auth = Auth(dir: dir), secret = Data("12345678901234567890".utf8)
+    precondition(auth.setPassword(PasswordHash("123456", rounds: 1000)!))
+    let fake = "12345678"
+    let server = Server(token: fake, localName: "m.local", auth: auth)
+    // Server and Auth state belongs to server.queue: every access below goes through it.
+    func client() -> Client {
+        let c = Client(NWConnection(host: "127.0.0.1", port: 9, using: .tcp))
+        server.clients[ObjectIdentifier(c)] = c
+        return c
+    }
+    func head(_ line: String, _ s: String) -> String { "\(line) HTTP/1.1\r\nCookie: rs_s=\(s)" }
+    func stream(_ s: String) -> Client {
+        let c = client()
+        _ = server.handle(c, head("GET /stream?t=1", s), Data())
+        return c
+    }
+    var a = "", b = ""
+    server.queue.sync {
+        server.touch.allowedIP = "*"
+        a = auth.newSession()!
+        b = auth.newSession()!
+        // no session, or only the old URL code: login page and no stream
+        for target in ["/", "/?k=\(fake)", "/stream?t=9", "/stream?k=\(fake)&t=9"] {
+            let c = client(), h = "GET \(target) HTTP/1.1\r\nHost: m.local:8765"
+            precondition(server.page(h) == loginHTML(totp: false))
+            _ = server.handle(c, h, Data())
+            precondition(!c.isStream)
+            server.drop(c)
+        }
+        precondition(server.page(head("GET /", a)) == pageHTML(nil))
+        // password checks in flight stay below the client limit
+        for _ in 0..<6 {
+            _ = server.handle(client(), "POST /login HTTP/1.1\r\nHost: m.local:8765\r\nX-ReviveScreen: 1\r\nContent-Length: 3", Data("p=x".utf8))
+        }
+        precondition(server.checking == Server.maxChecks)
+    }
+    // wait for the password checks: each one finishes in the block that counts it down
+    let deadline = Date() + 30
+    while server.queue.sync(execute: { server.checking }) > 0 {
+        precondition(Date() < deadline)
+        Thread.sleep(forTimeInterval: 0.05)
+    }
+    server.queue.sync {
+        let first = stream(a), intruder = stream(b)
+        precondition(first.isStream && !intruder.isStream)
+        precondition(server.mayTouch(client(), "1", head("POST /touch", a)) && !server.mayTouch(client(), "1", head("POST /touch", b)))
+        let reload = stream(a)
+        server.drop(intruder)
+        server.drop(reload) // the other stream of this id stays in control
+        precondition(server.mayTouch(client(), "1", head("POST /touch", a)))
+
+        precondition(auth.setTOTP(secret) && auth.setApproval(true) && auth.requestApproval("x") != nil)
+        let code = totpCode(secret, step: Int(Date().timeIntervalSince1970) / 30)
+        server.finishLogin(client(), "127.0.0.1", "", code, true) // answered "busy"
+        precondition(auth.matchTOTP(code) != nil)
+    }
+    selftestHTTP(server, auth, fake)
+}
+
+// The real listener on a free loopback port, asked by curl: without a session cookie nothing of the screen comes out.
+func selftestHTTP(_ server: Server, _ auth: Auth, _ fake: String) {
+    var session = ""
+    server.queue.sync {
+        server.dropAll()
+        precondition(auth.setApproval(false))
+        session = auth.newSession()!
+        server.newFrame(Data("frame-bytes".utf8))
+    }
+    server.start(on: .any, loopback: true)
+    let deadline = Date() + 5
+    var port: UInt16 = 0
+    while port == 0 {
+        precondition(Date() < deadline, "no loopback listener")
+        port = server.queue.sync { server.listener?.port?.rawValue ?? 0 }
+        Thread.sleep(forTimeInterval: 0.02)
+    }
+    defer { server.queue.sync { server.stop() } }
+    func curl(_ path: String, _ extra: [String] = []) -> String {
+        let p = Process(), out = Pipe()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
+        p.arguments = ["-q", "-s", "-i", "--noproxy", "*", "--max-time", "2"] + extra + ["http://127.0.0.1:\(port)\(path)"]
+        p.standardOutput = out
+        try! p.run()
+        let d = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return String(decoding: d, as: UTF8.self)
+    }
+    func report(_ label: String, _ reply: String) {
+        print("curl GET \(label) -> \(reply.components(separatedBy: "\r\n")[0])")
+    }
+    for path in ["/stream?t=1", "/stream?k=\(fake)&t=1"] {
+        let r = curl(path)
+        report(path, r)
+        precondition(r.hasPrefix("HTTP/1.1 401 ") && !r.contains("--frame") && !r.contains("frame-bytes"))
+    }
+    for path in ["/", "/?k=\(fake)"] {
+        let r = curl(path)
+        report(path, r)
+        precondition(r.hasPrefix("HTTP/1.1 200 ") && r.contains("<form id=\"f\">") && !r.contains("<img id=\"v\""))
+    }
+    // control: with the cookie the same listener does stream, so the refusals above mean something
+    let r = curl("/stream?t=1", ["--cookie", "rs_s=\(session)"])
+    report("/stream?t=1 (with session cookie)", r)
+    precondition(r.hasPrefix("HTTP/1.1 200 ") && r.contains("frame-bytes"))
 }
 
 // 10 s black H.264 baseline + silent AAC (ffmpeg): the iPad stays awake while it plays.
@@ -198,6 +333,8 @@ final class Client {
     var headerDone = false, isStream = false, sending = false, done = false
     var lastSeq = 0, sendID = 0
     var streamID = ""
+    var session: String? // set on streams opened while a password is on
+    var owner = "" // of a stream: session hash, or address without a password
     init(_ c: NWConnection) { conn = c }
 }
 
@@ -210,22 +347,58 @@ final class Server {
     var listener: NWListener?
     let localName: String
     let touch: TouchControl
-    init(token: String, localName: String) {
+    let auth: Auth
+    private let kdf = DispatchQueue(label: "revivescreen.kdf") // password hashing is slow by design
+    static let controllerIdle = 5.0
+    private var controller: (id: String, last: TimeInterval)? // one at a time while a password is on
+    private var sweeper: DispatchSourceTimer?
+    static let maxChecks = 4 // below the 16 client slots, so waiting logins cannot take them all
+    private(set) var checking = 0
+    init(token: String, localName: String, auth: Auth) {
+        self.auth = auth
         self.token = token
         self.localName = localName
         touch = TouchControl(queue: queue)
     }
 
-    func start() {
+    // loopback: for the self-test, which must not listen on the network or on the real port
+    func start(on port: NWEndpoint.Port = 8765, loopback: Bool = false) {
         let tcp = NWProtocolTCP.Options()
         tcp.enableKeepalive = true
         tcp.keepaliveIdle = 5
         tcp.noDelay = true
-        guard let l = try? NWListener(using: NWParameters(tls: nil, tcp: tcp), on: 8765) else { die("cannot listen on 8765") }
+        let params = NWParameters(tls: nil, tcp: tcp)
+        if loopback { params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: port) }
+        guard let l = try? loopback ? NWListener(using: params) : NWListener(using: params, on: port) else { die("cannot listen on \(port)") }
         l.stateUpdateHandler = { if case .failed(let e) = $0 { die("listener failed (port busy?): \(e)") } }
         l.newConnectionHandler = { [weak self] c in self?.accept(c) }
         l.start(queue: queue)
         listener = l
+        // an idle screen sends no frames: close expired sessions anyway
+        let s = DispatchSource.makeTimerSource(queue: queue)
+        s.schedule(deadline: .now() + 2, repeating: 2)
+        s.setEventHandler { [weak self] in self?.dropExpired() }
+        s.resume()
+        sweeper = s
+    }
+
+    func stop() {
+        listener?.cancel()
+        sweeper?.cancel()
+        dropAll()
+    }
+
+    func dropExpired() {
+        for c in Array(clients.values) where c.isStream {
+            if let h = c.session, !auth.isLive(h) { drop(c) }
+        }
+    }
+
+    // After a settings change: nobody stays connected and no button stays down.
+    func dropAll() {
+        touch.allowedIP = nil // releases a held button; the menu restores the permission if it still applies
+        controller = nil
+        for c in Array(clients.values) { drop(c) }
     }
 
     func accept(_ c: NWConnection) {
@@ -247,7 +420,10 @@ final class Server {
         if cl.done { return }
         cl.done = true
         clients[ObjectIdentifier(cl)] = nil
-        if cl.isStream { touch.streamDropped(cl.streamID) }
+        if cl.isStream && !clients.values.contains(where: { $0.isStream && $0.streamID == cl.streamID }) {
+            touch.streamDropped(cl.streamID)
+            if controller?.id == cl.streamID { controller = nil }
+        }
         cl.conn.cancel()
     }
 
@@ -268,16 +444,30 @@ final class Server {
         }
     }
 
+    func session(_ head: String) -> String? { auth.session(cookieValue(head, "rs_s")) }
+
     // Touch needs the stream of this id to be alive and both to come from the allowed iPad.
-    func mayTouch(_ cl: Client, _ id: String) -> Bool {
-        guard let ip = touch.allowedIP, clientIP(cl.conn) == ip else { return false }
+    // With a password: both need the same session instead, and no other device may be in control.
+    func mayTouch(_ cl: Client, _ id: String, _ head: String) -> Bool {
+        guard let ip = touch.allowedIP else { return false }
+        if auth.enabled {
+            guard let h = session(head), clients.values.contains(where: { $0.isStream && $0.streamID == id && $0.session == h }) else { return false }
+            guard let c = controller, c.id != id else { return true }
+            return ProcessInfo.processInfo.systemUptime - c.last >= Server.controllerIdle
+        }
+        guard clientIP(cl.conn) == ip else { return false }
         return clients.values.contains { $0.isStream && $0.streamID == id && clientIP($0.conn) == ip }
+    }
+
+    func headersOK(_ head: String) -> Bool {
+        let names: [String?] = [nil] + lanIPs() // the Mac may have Ethernet and Wi-Fi addresses
+        return names.contains { touchHeadersOK(head, localName: localName, lanIP: $0) }
     }
 
     // false: wait for the rest of the body
     func handleTouch(_ cl: Client, _ id: String, _ head: String, _ body: Data) -> Bool {
-        let names: [String?] = [nil] + lanIPs() // the Mac may have Ethernet and Wi-Fi addresses
-        guard mayTouch(cl, id), names.contains(where: { touchHeadersOK(head, localName: localName, lanIP: $0) }),
+        if auth.enabled && session(head) == nil { unauthorized(cl); return true }
+        guard mayTouch(cl, id, head), headersOK(head),
               touch.display != nil else {
             reply(cl, 403, "Forbidden", "text/plain", "forbidden")
             return true
@@ -289,6 +479,10 @@ final class Server {
             if body.count < n { return false }
             let admitted = touch.admit()
             let events = parseTouch(body.prefix(n))
+            if auth.enabled && events != nil {
+                if controller?.id != id { touch.release() }
+                controller = (id, ProcessInfo.processInfo.systemUptime)
+            }
             if let events { touch.apply(id, events, admitted: admitted) }
             if !admitted { reply(cl, 429, "Too Many Requests", "text/plain", "too many requests") }
             else if events == nil { reply(cl, 400, "Bad Request", "text/plain", "bad request") }
@@ -297,13 +491,87 @@ final class Server {
         return true
     }
 
+    func unauthorized(_ cl: Client) { reply(cl, 401, "Unauthorized", "text/plain", "unauthorized") }
+
+    // false: wait for the rest of the body
+    func handleLogin(_ cl: Client, _ head: String, _ body: Data) -> Bool {
+        guard headersOK(head), let ip = clientIP(cl.conn) else { reply(cl, 403, "Forbidden", "text/plain", "forbidden"); return true }
+        switch touchBodyLength(head) {
+        case .bad: reply(cl, 400, "Bad Request", "text/plain", "bad request")
+        case .tooLarge: reply(cl, 413, "Payload Too Large", "text/plain", "too large")
+        case .ok(let n):
+            if body.count < n { return false }
+            let form = parseForm(body.prefix(n))
+            if let id = form["w"] {
+                switch auth.poll(id, ip) {
+                case .wait: reply(cl, 200, "OK", "text/plain", "wait")
+                case .denied: reply(cl, 403, "Forbidden", "text/plain", "denied")
+                case .granted:
+                    if let d = auth.newDevice() { grant(cl, device: d) } else { notSaved(cl) }
+                }
+                return true
+            }
+            guard checking < Server.maxChecks else { reply(cl, 503, "Service Unavailable", "text/plain", "busy"); return true }
+            guard auth.begin(ip) else { reply(cl, 429, "Too Many Requests", "text/plain", "locked"); return true }
+            let record = auth.password, password = form["p"] ?? ""
+            checking += 1
+            kdf.async { [weak self] in
+                let ok = record?.verify(password) ?? false
+                self?.queue.async { self?.checking -= 1; self?.finishLogin(cl, ip, head, form["c"] ?? "", ok && record == self?.auth.password) }
+            }
+        }
+        return true
+    }
+
+    func finishLogin(_ cl: Client, _ ip: String, _ head: String, _ code: String, _ passwordOK: Bool) {
+        let step = passwordOK ? auth.matchTOTP(code) : nil
+        auth.end(ip, success: step != nil)
+        if cl.done { return }
+        guard let step else { reply(cl, 403, "Forbidden", "text/plain", "denied"); return }
+        guard auth.approvalOn && !auth.isDevice(cookieValue(head, "rs_d")) else {
+            if auth.useTOTP(step) { grant(cl) } else { notSaved(cl) }
+            return
+        }
+        guard let id = auth.requestApproval(ip) else { reply(cl, 503, "Service Unavailable", "text/plain", "busy"); return }
+        guard auth.useTOTP(step) else { auth.cancelApproval(); notSaved(cl); return } // only now: a "busy" answer must leave the code usable
+        reply(cl, 200, "OK", "text/plain", "pending \(id)")
+        // common modes: shows even while the menu is open, and leaves the main queue free while the dialog is up
+        let until = Date() + Auth.approvalLife
+        RunLoop.main.perform(inModes: [.common]) {
+            let allow = askApproval(ip, until: until)
+            self.queue.async { self.auth.decide(id, allow: allow) }
+        }
+        CFRunLoopWakeUp(CFRunLoopGetMain())
+    }
+
+    func notSaved(_ cl: Client) { reply(cl, 500, "Internal Server Error", "text/plain", "not saved") }
+
+    func grant(_ cl: Client, device: String? = nil) {
+        func cookie(_ name: String, _ value: String, _ life: TimeInterval) -> String {
+            "Set-Cookie: \(name)=\(value); Max-Age=\(Int(life)); Path=/; HttpOnly; SameSite=Strict"
+        }
+        guard let session = auth.newSession() else { notSaved(cl); return }
+        var headers = [cookie("rs_s", session, Auth.sessionLife)]
+        if let device { headers.append(cookie("rs_d", device, Auth.deviceLife)) }
+        reply(cl, 200, "OK", "text/plain", Data("ok".utf8), headers)
+    }
+
+    func page(_ head: String) -> String {
+        if !auth.enabled { return pageHTML(token) }
+        return session(head) != nil ? pageHTML(nil) : loginHTML(totp: auth.totpOn)
+    }
+
     // false: the request is not complete yet
     func handle(_ cl: Client, _ head: String, _ body: Data) -> Bool {
-        switch parseRoute(head, token: token) {
-        case .page: reply(cl, 200, "OK", "text/html; charset=utf-8", pageHTML(token))
+        let locked = auth.enabled
+        switch parseRoute(head, token: token, locked: locked) {
+        case .page: reply(cl, 200, "OK", "text/html; charset=utf-8", page(head))
+        case .login: return handleLogin(cl, head, body)
         case .ping(let id): // "0" tells the page its stream is gone (drop or server restart), "2" that it may send touches
-            let alive = clients.values.contains { $0.isStream && $0.streamID == id }
-            reply(cl, 200, "OK", "text/plain", mayTouch(cl, id) ? "2" : alive ? "1" : "0")
+            if locked && session(head) == nil { unauthorized(cl); break }
+            let owner = session(head) ?? clientIP(cl.conn) ?? ""
+            let alive = clients.values.contains { $0.isStream && $0.streamID == id && (!locked || $0.owner == owner) }
+            reply(cl, 200, "OK", "text/plain", mayTouch(cl, id, head) ? "2" : alive ? "1" : "0")
         case .touch(let id): return handleTouch(cl, id, head, body)
         case .forbidden: // delay slows guessing of the short key (max 16 clients at once)
             queue.asyncAfter(deadline: .now() + 1) { [weak self, weak cl] in
@@ -323,6 +591,17 @@ final class Server {
         case .notFound: reply(cl, 404, "Not Found", "text/plain", "not found")
         case .badRequest: reply(cl, 400, "Bad Request", "text/plain", "bad request")
         case .stream(let id):
+            if locked {
+                guard let h = session(head) else { unauthorized(cl); break }
+                cl.session = h
+            }
+            // a stream id belongs to one owner, so control state keyed by it cannot be shared or cleared by another
+            let owner = cl.session ?? clientIP(cl.conn) ?? ""
+            if clients.values.contains(where: { $0.isStream && $0.streamID == id && $0.owner != owner }) {
+                reply(cl, 409, "Conflict", "text/plain", "stream id in use")
+                break
+            }
+            cl.owner = owner
             cl.isStream = true
             cl.streamID = id
             send(cl, Data("HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n--frame\r\n".utf8), close: false)
@@ -369,23 +648,69 @@ final class Server {
     func newFrame(_ jpg: Data) {
         latest = jpg
         seq += 1
+        dropExpired()
         for c in Array(clients.values) { pump(c) }
     }
 }
 
-func pageHTML(_ token: String) -> String {
-    let h = """
+func headHTML(_ icon: String) -> String {
+    """
     <!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-    <link rel="apple-touch-icon" sizes="180x180" href="/i/__T__.png">
+    <link rel="apple-touch-icon" sizes="180x180" href="/i/\(icon).png">
     <title>ReviveScreen</title>
-    <style>html,body{margin:0;background:#000;height:100%;overflow:hidden}img{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;-webkit-touch-callout:none;-webkit-user-select:none}#w{position:absolute;top:0;left:0;width:1px;height:1px;opacity:0.01;pointer-events:none}#h{position:fixed;bottom:12px;left:0;right:0;text-align:center;color:#fff;opacity:0.5;font:14px sans-serif;pointer-events:none}</style></head>
-    <body><img id="v"><video id="w" loop preload="auto" webkit-playsinline playsinline src="/v/__T__.mp4"></video><div id="h">Tap to keep the screen on</div>
+    """
+}
+
+func loginHTML(totp: Bool) -> String {
+    let code = totp ? #"<input id="c" type="tel" maxlength="6" autocomplete="off" placeholder="Authenticator code" aria-label="Authenticator code">"# : ""
+    return headHTML("icon") + """
+
+    <style>html,body{margin:0;background:#000;color:#fff;font:16px sans-serif;text-align:center}form{margin:20% auto 0;width:260px}input,button{display:block;box-sizing:border-box;width:100%;margin:0 0 12px;padding:10px;font-size:16px;border-radius:6px;border:0}button{background:#07f;color:#fff}</style></head>
+    <body><form id="f"><input id="p" type="password"
+    autocomplete="current-password"
+    placeholder="Password"
+    aria-label="Password">\(code)<button id="b">Sign in</button><div id="m" role="status"></div></form>
     <script>
-    var K="__T__",img=document.getElementById("v"),vid=document.getElementById("w"),hint=document.getElementById("h"),S,alive=true,touchOn=false;
-    function load(){S=Date.now();img.src="/stream?k="+K+"&t="+S;}
+    var f=document.getElementById("f"),p=document.getElementById("p"),c=document.getElementById("c"),b=document.getElementById("b"),m=document.getElementById("m");
+    function say(t,wait){m.textContent=t;b.disabled=!!wait;}
+    function send(body){
+      var x=new XMLHttpRequest();
+      x.open("POST","/login");
+      x.setRequestHeader("X-ReviveScreen","1");
+      x.timeout=15000;
+      x.ontimeout=x.onerror=function(){say("Cannot reach the Mac.");};
+      x.onload=function(){
+        var r=x.responseText;
+        if(r==="ok"){location.reload();return;}
+        if(r==="wait"){poll(body);return;}
+        if(r.indexOf("pending ")===0){say("Allow this device on the Mac.",true);poll("w="+r.slice(8));return;}
+        say(r==="locked"?"Too many attempts. Wait, then retry.":r==="busy"?"Busy, or approval is not available now. Wait a few minutes.":"Access denied.");
+      };
+      x.send(body);
+    }
+    function poll(body){setTimeout(function(){send(body);},2000);}
+    f.addEventListener("submit",function(e){
+      e.preventDefault();
+      if(b.disabled){return;}
+      say("Checking...",true);
+      send("p="+encodeURIComponent(p.value)+"&c="+(c?encodeURIComponent(c.value):""));
+    },false);
+    </script></body></html>
+    """
+}
+
+// token nil: a password is on and the session cookie authorizes the requests.
+func pageHTML(_ token: String?) -> String {
+    let h = headHTML("__I__") + """
+
+    <style>html,body{margin:0;background:#000;height:100%;overflow:hidden}img{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;-webkit-touch-callout:none;-webkit-user-select:none}#w{position:absolute;top:0;left:0;width:1px;height:1px;opacity:0.01;pointer-events:none}#h{position:fixed;bottom:12px;left:0;right:0;text-align:center;color:#fff;opacity:0.5;font:14px sans-serif;pointer-events:none}</style></head>
+    <body><img id="v"><video id="w" loop preload="auto" webkit-playsinline playsinline src="/v/__V__.mp4"></video><div id="h">Tap to keep the screen on</div>
+    <script>
+    var Q="__Q__",img=document.getElementById("v"),vid=document.getElementById("w"),hint=document.getElementById("h"),S,alive=true,touchOn=false;
+    function load(){S=Date.now();img.src="/stream"+Q+S;}
     function play(){try{var p=vid.play();if(p&&p.catch){p.catch(function(){});}}catch(e){}}
     function pause(){try{vid.pause();}catch(e){}}
     function tap(){if(vid.paused){play();}}
@@ -396,13 +721,14 @@ func pageHTML(_ token: String) -> String {
     document.addEventListener("touchmove",function(e){e.preventDefault();},false);
     setInterval(function(){
       var x=new XMLHttpRequest();
-      x.open("GET","/ping?k="+K+"&t="+S);
+      x.open("GET","/ping"+Q+S);
       x.timeout=2500;
       x.ontimeout=function(){alive=false;off();pause();};
       x.onerror=function(){alive=false;off();pause();};
       x.onload=function(){
+        if(x.status===401){location.reload();return;}
         if(x.status!==200){alive=false;off();pause();return;}
-        if(x.responseText==="2"){touchOn=true;}else{off();}
+        if(x.responseText==="2"){on();}else{off();}
         if(touchOn||x.responseText==="1"){
           alive=true;
           if(vid.paused){hint.style.display="block";if(vid.error){try{vid.load();}catch(e){}}play();}
@@ -412,10 +738,16 @@ func pageHTML(_ token: String) -> String {
     },3000);
     // touch control. mode: "" idle, wait, hold, scroll, drag, pinch, dead (ignore until all fingers are up)
     var q=[],seq=0,busy=false,sentMove=0,wait=0,mode="",finger=null,sx,sy,su,sv,lastU,lastV,hold=0,press=0,base=0,firstTap=true,skip=false;
-    function push(k,u,v){
-      var e={k:k,u:u,v:v};
-      if((k==="m"||k==="s")&&q.length&&q[q.length-1].k===k){q[q.length-1]=e;}else{q.push(e);}
-      lastU=u;lastV=v;
+    function moving(k){return k==="m"||k==="s"||k==="h"||k==="w";}
+    function clamp(n){return Math.max(-2000,Math.min(2000,n));}
+    // x: the extra fields of a key or text line, or the wheel deltas
+    function push(k,u,v,x){
+      var e={k:k,u:u,v:v,x:x},last=q[q.length-1];
+      if(moving(k)&&last&&last.k===k){
+        if(k==="w"){e.x=[clamp(last.x[0]+x[0]),clamp(last.x[1]+x[1])];}
+        q[q.length-1]=e;
+      }else{q.push(e);}
+      if(k!=="t"&&k!=="k"){lastU=u;lastV=v;} // keys carry no position: a held drag keeps its own
       clearTimeout(hold);
       if(mode==="drag"){hold=setTimeout(still,300);}
       pump();
@@ -429,29 +761,31 @@ func pageHTML(_ token: String) -> String {
       clearTimeout(press);clearTimeout(hold);
       if(was==="drag"){push("u",lastU,lastV);}
     }
-    function off(){touchOn=false;q=[];mode="dead";clearTimeout(press);clearTimeout(hold);}
+    function off(){touchOn=false;q=[];mode="dead";mdown=false;clearTimeout(press);clearTimeout(hold);keys(false);}
+    function on(){touchOn=true;keys(true);}
     function pump(){
       if(busy||!q.length){return;}
       var now=Date.now(),b,body="",i,x;
-      if(q.length===1&&(q[0].k==="m"||q[0].k==="s")&&now-sentMove<33){
+      if(q.length===1&&moving(q[0].k)&&now-sentMove<33){
         if(!wait){wait=setTimeout(function(){wait=0;pump();},33-(now-sentMove));}
         return;
       }
       b=q.splice(0,16);
       for(i=0;i<b.length;i++){
-        if(b[i].k==="m"||b[i].k==="s"){sentMove=now;}
+        if(moving(b[i].k)){sentMove=now;}
         seq++;
-        body+=seq+" "+b[i].k+" "+b[i].u+" "+b[i].v+"\\n";
+        body+=seq+" "+b[i].k+" "+b[i].u+" "+b[i].v+(b[i].x===undefined?"":" "+[].concat(b[i].x).join(" "))+"\\n";
       }
       x=new XMLHttpRequest();
       busy=true;
-      x.open("POST","/touch?k="+K+"&t="+S);
+      x.open("POST","/touch"+Q+S);
       x.setRequestHeader("X-ReviveScreen","1");
       x.timeout=2500;
       x.ontimeout=x.onerror=function(){busy=false;q=[];};
       x.onload=function(){
         busy=false;
-        if(x.status===403){off();}else if(x.status!==200){q=[];}
+        if(x.status===401){location.reload();}
+        else if(x.status===403){off();}else if(x.status!==200){q=[];}
         pump();
       };
       x.send(body);
@@ -536,9 +870,114 @@ func pageHTML(_ token: String) -> String {
       stop("dead");
     },false);
     img.addEventListener("gesturestart",function(e){if(touchOn){e.preventDefault();}},false);
+    // desktop mouse. iOS also sends mouse events after a touch: those are ignored, or a tap would click twice
+    var mdown=false,touched=0,fingers=0;
+    // no button pressed any more: it was released where no mouseup reached the page
+    function released(e){return e.buttons!==undefined?!(e.buttons&1):e.which===0;}
+    // a long press can raise contextmenu while the finger is still down: the gesture already sends the right click
+    function touching(e){touched=Date.now();fingers=e.touches.length;}
+    document.addEventListener("touchstart",touching,false);
+    document.addEventListener("touchend",touching,false);
+    document.addEventListener("touchcancel",touching,false);
+    function mouse(){return touchOn&&!fingers&&Date.now()-touched>800;}
+    function mouseUp(e){
+      var p;
+      if(!mdown){return;}
+      mdown=false;
+      p=e&&at(e,false);
+      if(p){lastU=p[0];lastV=p[1];}
+      stop("");
+    }
+    img.addEventListener("mousedown",function(e){
+      var p;
+      if(!mouse()){return;}
+      e.preventDefault();
+      // Ctrl+click on a Mac is a right click: contextmenu sends it
+      p=e.button===0&&!(APPLE&&e.ctrlKey)&&at(e,true);
+      if(p){stop("");mode="drag";mdown=true;push("p",p[0],p[1]);}
+    },false);
+    window.addEventListener("mousemove",function(e){
+      var p;
+      if(!mouse()){return;}
+      if(mdown&&released(e)){mouseUp(e);return;}
+      p=at(e,!mdown);
+      if(p&&(mdown||e.target===img)){push(mdown?"m":"h",p[0],p[1]);}
+    },false);
+    window.addEventListener("mouseup",function(e){if(e.button===0){mouseUp(e);}},false);
+    window.addEventListener("blur",function(){mouseUp();},false);
+    img.addEventListener("contextmenu",function(e){
+      var p;
+      e.preventDefault();
+      if(!mouse()){return;}
+      mouseUp(e);
+      p=at(e,true);
+      if(p){push("r",p[0],p[1]);}
+    },false);
+    img.addEventListener("wheel",function(e){
+      var p,k=e.deltaMode===1?40:e.deltaMode===2?800:1,dx,dy;
+      if(!mouse()){return;}
+      e.preventDefault();
+      p=at(e,true);
+      dx=clamp(Math.round(-e.deltaX*k));dy=clamp(Math.round(-e.deltaY*k));
+      if(p&&(dx||dy)){push("w",p[0],p[1],[dx,dy]);}
+    },false);
+    // keyboard. Mac virtual key codes, by KeyboardEvent.code and, where that is missing, by keyCode
+    var CODES={KeyA:0,KeyS:1,KeyD:2,KeyF:3,KeyH:4,KeyG:5,KeyZ:6,KeyX:7,KeyC:8,KeyV:9,IntlBackslash:10,KeyB:11,KeyQ:12,KeyW:13,KeyE:14,KeyR:15,KeyY:16,KeyT:17,
+      Digit1:18,Digit2:19,Digit3:20,Digit4:21,Digit6:22,Digit5:23,Equal:24,Digit9:25,Digit7:26,Minus:27,Digit8:28,Digit0:29,BracketRight:30,KeyO:31,KeyU:32,BracketLeft:33,
+      KeyI:34,KeyP:35,Enter:36,KeyL:37,KeyJ:38,Quote:39,KeyK:40,Semicolon:41,Backslash:42,Comma:43,Slash:44,KeyN:45,KeyM:46,Period:47,Tab:48,Space:49,Backquote:50,
+      Backspace:51,Escape:53,NumpadDecimal:65,NumpadMultiply:67,NumpadAdd:69,NumpadDivide:75,NumpadEnter:76,NumpadSubtract:78,NumpadEqual:81,Numpad0:82,Numpad1:83,
+      Numpad2:84,Numpad3:85,Numpad4:86,Numpad5:87,Numpad6:88,Numpad7:89,Numpad8:91,Numpad9:92,F5:96,F6:97,F7:98,F3:99,F8:100,F9:101,F11:103,F10:109,F12:111,
+      Home:115,PageUp:116,Delete:117,F4:118,End:119,F2:120,PageDown:121,F1:122,ArrowLeft:123,ArrowRight:124,ArrowDown:125,ArrowUp:126};
+    var OLD={8:"Backspace",9:"Tab",13:"Enter",27:"Escape",32:"Space",33:"PageUp",34:"PageDown",35:"End",36:"Home",37:"ArrowLeft",38:"ArrowUp",39:"ArrowRight",40:"ArrowDown",
+      46:"Delete",186:"Semicolon",187:"Equal",188:"Comma",189:"Minus",190:"Period",191:"Slash",192:"Backquote",219:"BracketLeft",220:"Backslash",221:"BracketRight",222:"Quote"};
+    var APPLE=/Mac|iPad|iPhone|iPod/.test(navigator.platform),listening=false;
+    function keyName(e){
+      var n=e.keyCode;
+      if(e.code){return e.code;}
+      if(n>=65&&n<=90){return "Key"+String.fromCharCode(n);}
+      if(n>=48&&n<=57){return "Digit"+(n-48);}
+      if(n>=112&&n<=123){return "F"+(n-111);}
+      return OLD[n];
+    }
+    function type(c){push("t",0,0,c.toString(16));}
+    // the code point of a key that produces one character, else 0
+    function printable(k){
+      var a;
+      if(!k){return 0;}
+      a=k.charCodeAt(0);
+      if(k.length===1){return a;}
+      if(k.length===2&&a>=0xd800&&a<=0xdbff){return (a-0xd800)*1024+k.charCodeAt(1)-0xdc00+65536;}
+      return 0;
+    }
+    function keydown(e){
+      var c=printable(e.key),n=keyName(e),graph=e.getModifierState&&e.getModifierState("AltGraph"),mods;
+      // shortcut: dead keys and input methods are not composed; type those characters on the Mac
+      if(e.isComposing||e.key==="Dead"||e.key==="Process"){return;}
+      if(c&&(graph||!(e.ctrlKey||e.metaKey))){e.preventDefault();type(c);return;}
+      // without e.key the character arrives with keypress
+      if(e.key===undefined&&!(e.ctrlKey||e.metaKey)&&(!OLD[e.keyCode]||e.keyCode>=186||e.keyCode===32)&&!(e.keyCode>=112&&e.keyCode<=123)){return;}
+      if(!CODES.hasOwnProperty(n)){return;}
+      e.preventDefault();
+      mods=(e.shiftKey?1:0)+(e.altKey?4:0);
+      if(APPLE){mods+=(e.ctrlKey?2:0)+(e.metaKey?8:0);}else{mods+=e.ctrlKey?8:0;}
+      push("k",0,0,[CODES[n],mods]);
+    }
+    function keypress(e){
+      if(e.key===undefined&&e.charCode>=32&&!e.ctrlKey&&!e.metaKey){e.preventDefault();type(e.charCode);}
+    }
+    function keys(want){
+      var f;
+      if(want===listening){return;}
+      listening=want;
+      f=want?"addEventListener":"removeEventListener";
+      document[f]("keydown",keydown,false);
+      document[f]("keypress",keypress,false);
+    }
     </script></body></html>
     """
-    return h.replacingOccurrences(of: "__T__", with: token)
+    return h.replacingOccurrences(of: "__I__", with: token ?? "icon")
+        .replacingOccurrences(of: "__V__", with: token ?? "clip")
+        .replacingOccurrences(of: "__Q__", with: token.map { "?k=\($0)&t=" } ?? "?t=")
 }
 
 // MARK: capture
@@ -627,7 +1066,9 @@ _ = NSApplication.shared
 NSApplication.shared.setActivationPolicy(.accessory)
 var host = ProcessInfo.processInfo.hostName
 host = (host.split(separator: ".").first.map(String.init) ?? host) + ".local"
-let server = Server(token: token, localName: host)
+let auth = Auth(dir: support)
+if auth.broken { print("cannot read \(support.path)/auth.json: access is locked until you set or turn off the password") }
+let server = Server(token: token, localName: host, auth: auth)
 server.start()
 
 func lanIPs() -> [String] {
@@ -649,31 +1090,44 @@ func lanIPs() -> [String] {
     }
     return out
 }
-let urls = ([host] + lanIPs()).map { "http://\($0):8765/?k=\(token)" }
+// name.local and the first private address; with a password on they carry no code
+func pageURLs(locked: Bool) -> [String] {
+    ([host] + lanIPs().prefix(1)).map { "http://\($0):8765/" + (locked ? "" : "?k=\(token)") }
+}
+let urls = pageURLs(locked: server.queue.sync { server.auth.enabled })
 urls.forEach { print($0) }
 fflush(stdout)
 
 final class Menu: NSObject, NSMenuDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let loginItem = NSMenuItem(title: "Start at Login", action: #selector(toggleLogin), keyEquivalent: "")
-    let touchItem = NSMenuItem(title: "Allow iPad Touch Control", action: #selector(toggleTouch), keyEquivalent: "")
+    let touchItem = NSMenuItem(title: "Allow Remote Control", action: #selector(toggleTouch), keyEquivalent: "")
     static let touchKey = "touchIP" // the only iPad allowed to control the Mac; absent = off
+    // ("*" while a password is on: any signed-in device)
+    var urlItems: [NSMenuItem] = []
+    let codeItem = NSMenuItem(title: "", action: #selector(copyURL(_:)), keyEquivalent: "")
+    let qrItem = NSMenuItem(title: "Show QR Code", action: nil, keyEquivalent: "")
+    let passwordItem = NSMenuItem(title: "Set Password…", action: #selector(setPassword), keyEquivalent: "")
+    let passwordOffItem = NSMenuItem(title: "Turn Off Password", action: #selector(turnOffPassword), keyEquivalent: "")
+    let totpItem = NSMenuItem(title: "Require Authenticator Code", action: #selector(toggleTOTP), keyEquivalent: "")
+    let approvalItem = NSMenuItem(title: "Require Approval on Mac", action: #selector(toggleApproval), keyEquivalent: "")
+    let forgetItem = NSMenuItem(title: "Forget Devices", action: #selector(forgetDevices), keyEquivalent: "")
     init(_ urls: [String]) {
         super.init()
         item.button?.image = NSImage(systemSymbolName: "ipad.landscape", accessibilityDescription: "ReviveScreen")
         let m = NSMenu()
-        for u in urls {
-            let i = NSMenuItem(title: "Copy \(u)", action: #selector(copyURL(_:)), keyEquivalent: "")
+        m.autoenablesItems = false // the second factors are disabled without a password
+        for _ in 0..<2 { // a LAN address may appear later
+            let i = NSMenuItem(title: "", action: #selector(copyURL(_:)), keyEquivalent: "")
             i.target = self
-            i.representedObject = u
+            urlItems.append(i)
             m.addItem(i)
         }
-        let c = NSMenuItem(title: "Copy code \(token)", action: #selector(copyURL(_:)), keyEquivalent: "")
-        c.target = self
-        c.representedObject = token
-        m.addItem(c)
-        // the first LAN address works on any client; .local is the fallback
-        m.addItem(qrMenuItem(urls.count > 1 ? urls[1] : urls[0]))
+        codeItem.title = "Copy code \(token)"
+        codeItem.target = self
+        codeItem.representedObject = token
+        m.addItem(codeItem)
+        m.addItem(qrItem)
         m.addItem(.separator())
         for mode in DisplayMode.allCases {
             let i = NSMenuItem(title: mode.title, action: #selector(chooseMode(_:)), keyEquivalent: "")
@@ -697,7 +1151,12 @@ final class Menu: NSObject, NSMenuDelegate {
         m.addItem(loginItem)
         touchItem.target = self
         m.addItem(touchItem)
-        refreshTouch()
+        m.addItem(.separator())
+        for i in [passwordItem, passwordOffItem, totpItem, approvalItem, forgetItem] {
+            i.target = self
+            m.addItem(i)
+        }
+        refreshAuth()
         m.delegate = self
         m.addItem(.separator())
         m.addItem(NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
@@ -706,14 +1165,71 @@ final class Menu: NSObject, NSMenuDelegate {
     // the user can change login items in System Settings at any time
     func menuNeedsUpdate(_ menu: NSMenu) {
         loginItem.state = loginState()
+        refreshAuth()
+    }
+    // URLs, QR and the security items all depend on the password
+    func refreshAuth() {
+        let (locked, usable, totp, approval) = server.queue.sync {
+            (server.auth.enabled, server.auth.password != nil, server.auth.totpOn, server.auth.approvalOn)
+        }
+        let urls = pageURLs(locked: locked)
+        for (n, i) in urlItems.enumerated() {
+            i.isHidden = n >= urls.count
+            if n >= urls.count { continue }
+            i.title = "Copy \(urls[n])"
+            i.representedObject = urls[n]
+        }
+        codeItem.isHidden = locked
+        // the first LAN address works on any client; .local is the fallback
+        let qr = qrMenuItem(urls.count > 1 ? urls[1] : urls[0])
+        let sub = qr.submenu
+        qr.submenu = nil // a submenu can have one parent only
+        qrItem.submenu = sub
+        qrItem.isEnabled = sub != nil
+        passwordOffItem.isHidden = !locked
+        totpItem.isEnabled = usable
+        totpItem.state = totp ? .on : .off
+        approvalItem.isEnabled = usable
+        approvalItem.state = approval ? .on : .off
+        forgetItem.isEnabled = usable
         refreshTouch()
     }
+    // Every change signs all devices out.
+    func changeAuth(_ change: (Auth) -> Bool) {
+        let saved = server.queue.sync { () -> Bool in
+            guard change(server.auth) else { return false }
+            server.dropAll()
+            return true
+        }
+        if !saved { showAlert("Cannot save", "The security settings could not be written. Nothing changed.") }
+        refreshAuth()
+    }
+    @objc func setPassword() {
+        guard let p = askNewPassword() else { return }
+        guard let hash = PasswordHash(p) else { showAlert("Password not set", "It is too long."); return }
+        changeAuth { $0.setPassword(hash) }
+    }
+    @objc func turnOffPassword() { changeAuth { $0.setPassword(nil) } }
+    @objc func toggleTOTP() {
+        if totpItem.state == .on { changeAuth { $0.setTOTP(nil) } }
+        else if let e = enrollTOTP(host) { changeAuth { $0.setTOTP(e.secret, step: e.step) } }
+    }
+    @objc func toggleApproval() {
+        let on = approvalItem.state != .on
+        changeAuth { $0.setApproval(on) }
+    }
+    @objc func forgetDevices() { changeAuth { $0.forgetDevices() } }
     // active only with a saved address and the Accessibility permission
     func refreshTouch() {
-        let saved = UserDefaults.standard.string(forKey: Self.touchKey)
+        var saved = UserDefaults.standard.string(forKey: Self.touchKey)
+        // turning the password on or off changes who "allowed" means: back to off
+        if saved != nil && keptPermission(saved, locked: server.queue.sync { server.auth.enabled }) == nil {
+            UserDefaults.standard.removeObject(forKey: Self.touchKey)
+            saved = nil
+        }
         let active = CGPreflightPostEventAccess() ? saved : nil
         server.queue.async { server.touch.allowedIP = active }
-        touchItem.title = "Allow iPad Touch Control" + (saved.map { " (\($0))" } ?? "")
+        touchItem.title = "Allow Remote Control" + (saved.map { $0 == "*" ? "" : " (\($0))" } ?? "")
         touchItem.state = active != nil ? .on : saved != nil ? .mixed : .off
         item.button?.image = NSImage(systemSymbolName: active != nil ? "hand.tap.fill" : "ipad.landscape", accessibilityDescription: "ReviveScreen")
     }
@@ -721,12 +1237,16 @@ final class Menu: NSObject, NSMenuDelegate {
         if UserDefaults.standard.string(forKey: Self.touchKey) != nil {
             UserDefaults.standard.removeObject(forKey: Self.touchKey)
         } else {
-            let ips = server.queue.sync { Set(server.clients.values.filter(\.isStream).compactMap { clientIP($0.conn) }) }
-            guard ips.count == 1, let ip = ips.first else {
-                showAlert("Cannot allow touch control", ips.isEmpty ? "Open the page on the iPad first." : "More than one device is showing the page. Close it on all but the iPad.")
-                return
+            var allowed = "*"
+            if !server.queue.sync(execute: { server.auth.enabled }) {
+                let ips = server.queue.sync { Set(server.clients.values.filter(\.isStream).compactMap { clientIP($0.conn) }) }
+                guard ips.count == 1, let ip = ips.first else {
+                    showAlert("Cannot allow remote control", ips.isEmpty ? "Open the page on the iPad first." : "More than one device is showing the page. Close it on all but the iPad.")
+                    return
+                }
+                allowed = ip
             }
-            UserDefaults.standard.set(ip, forKey: Self.touchKey)
+            UserDefaults.standard.set(allowed, forKey: Self.touchKey)
             if !CGPreflightPostEventAccess() {
                 _ = CGRequestPostEventAccess()
                 showAlert("Permission needed", "Allow ReviveScreen in System Settings > Privacy & Security > Accessibility, then reopen the app.")

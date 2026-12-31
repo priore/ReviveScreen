@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.3.0] - 2026-12-31
+
+### Added
+- Optional password with a sign-in page; the URL then carries no code.
+- Optional second factors: authenticator code (TOTP) and approval on the Mac. "Forget Devices" signs everybody out.
+- Mouse (click, double click, drag, right click, movement, wheel) and keyboard control from a computer.
+
+### Changed
+- "Allow iPad Touch Control" is now "Allow Remote Control". With a password, any signed-in device can control, one at a time.
+- The menu shows two URLs: the `.local` name and the first private IP address.
+
 ## [1.2.0] - 2026-12-30
 
 ### Added
