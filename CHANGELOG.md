@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- Warning at launch in extend mode when "Displays have separate Spaces" is off: with it off, the Dock and menu bar can stay on the ReviveScreen display.
+
 ## [1.3.0] - 2026-12-31
 
 ### Added

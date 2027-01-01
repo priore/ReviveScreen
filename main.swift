@@ -1291,4 +1291,10 @@ Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { _ in restartCapture()
 NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { _ in
     server.queue.sync { server.touch.release() }
 }
+// with separate Spaces off, macOS keeps the Dock and menu bar on the virtual display: warn once at launch
+if settings.mode == .extend, !NSScreen.screensHaveSeparateSpaces {
+    Task { @MainActor in
+        showAlert("Displays have separate Spaces is off", "Turn it on in System Settings > Desktop & Dock > Mission Control, then log out and back in. Otherwise the Dock and menu bar can stay on the ReviveScreen display.")
+    }
+}
 NSApplication.shared.run()
